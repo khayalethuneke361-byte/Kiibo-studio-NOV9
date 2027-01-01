@@ -11,7 +11,11 @@ const init=n=>String(n).split(/\s+|@/).filter(Boolean).map(w=>w[0]).join('').sli
 let SES=null;try{SES=JSON.parse(localStorage.getItem('kc_ses')||'null')}catch(e){}
 async function auth(path,body){const r=await fetch(CLOUD.url+'/auth/v1/'+path,{method:'POST',headers:{apikey:CLOUD.key,'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw new Error(j.msg||j.error_description||j.message||'Sign in failed');return j}
 function keep(j){SES={at:j.access_token,rt:j.refresh_token,exp:Date.now()+j.expires_in*1000-60000};try{localStorage.setItem('kc_ses',JSON.stringify(SES))}catch(e){}}
-async function tok(){if(!SES)throw new Error('Signed out');if(Date.now()>SES.exp)keep(await auth('token?grant_type=refresh_token',{refresh_token:SES.rt}));return SES.at}
+let RF=null;
+async function tok(){if(!SES)throw new Error('Signed out');
+if(Date.now()>SES.exp){if(!RF)RF=(async()=>{let r;try{r=await fetch(CLOUD.url+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:CLOUD.key,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:SES.rt})})}catch(e){throw new Error('No internet connection')}
+if(r.status>=500)throw new Error('The server is busy, try again');const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error('Signed out');e.auth=1;throw e}keep(j)})().finally(()=>{RF=null});await RF}
+return SES.at}
 async function rpc(fn,args={}){const r=await fetch(CLOUD.url+'/rest/v1/rpc/'+fn,{method:'POST',headers:{apikey:CLOUD.key,Authorization:'Bearer '+await tok(),'Content-Type':'application/json'},body:JSON.stringify(args)});const t=await r.text();let j;try{j=JSON.parse(t)}catch(e){j=t}if(!r.ok)throw new Error(j.message||j.msg||t);return j}
 /* ----- state ----- */
 let tab='home',q='',fl='all',sel=null,D=null,busy=false,loginErr='';
@@ -24,7 +28,7 @@ async function load(){busy=true;render();try{
 const[u,c,l]=await Promise.all([rpc('admin_users'),rpc('admin_clubs'),rpc('admin_activity')]);
 const C=c.map(x=>({id:x.id,name:x.name,plan:x.plan,active:x.active,until:x.paid_until,grace:x.grace_days,members:x.members,live:x.live,owner:x.owner_email}));
 const A=u.map(x=>({id:x.user_id,email:x.email||'(no email)',name:x.full_name||x.email||'Unnamed',club:x.club_id,clubName:x.club_name||'No club',role:x.role||'none',seen:x.last_seen,devs:x.devices||[],st:x.banned?'banned':!x.club_id?'noclub':x.status=='removed'?'removed':x.status=='pending'?'pending':'active'}));
-D={C,A,L:l};try{X.sp=await rpc('admin_sport_overview')}catch(e){X.sp=null}}catch(e){if(/Signed out|refresh|JWT|invalid/i.test(e.message)){busy=false;return out('Please sign in again.')}toast(e.message)}busy=false;render()}
+D={C,A,L:l};try{X.sp=await rpc('admin_sport_overview')}catch(e){X.sp=null}}catch(e){if(e.auth||/^Signed out$|JWT expired/i.test(e.message)){busy=false;return out('Please sign in again.')}toast(e.message)}busy=false;render()}
 async function act(fn,args,msg){try{await rpc(fn,args);toast(msg);await load()}catch(e){toast(need11(e.message))}}
 /* ----- helpers ----- */
 const devMap=()=>{const m={};D.A.forEach(a=>a.devs.forEach(d=>{const k=devId(d);(m[k]=m[k]||[]).push(a)}));return m};
@@ -47,7 +51,13 @@ async function clearFiles(list){const r=await fetch(CLOUD.url+'/storage/v1/objec
 const spClub=id=>X.sp&&X.sp.clubs?X.sp.clubs.find(x=>x.id==id):null;
 const spTags=id=>{const s=spClub(id);if(!s||!s.teams.length)return'';const m={};s.teams.forEach(t=>m[t.sport]=(m[t.sport]||0)+1);return Object.entries(m).map(([k,n])=>`<span class="tag">${esc(cap(k))}${n>1?' ×'+n:''}</span>`).join(' ')};
 const spTotals=()=>{const m={};if(X.sp&&X.sp.clubs)X.sp.clubs.forEach(c=>c.teams.forEach(t=>{const o=m[t.sport]=m[t.sport]||{teams:0,players:0,fixtures:0,clubs:new Set()};o.teams++;o.players+=t.players;o.fixtures+=t.fixtures;o.clubs.add(c.id)}));return m};
-async function openClub(id){csel=id;sel=null;X.det=null;render();try{X.det=await rpc('admin_club_detail',{p_club:id})}catch(e){X.det={id,error:need11(e.message)}}render()}
+async function openClub(id){csel=id;sel=null;X.det=null;X.acc=null;render();try{X.det=await rpc('admin_club_detail',{p_club:id})}catch(e){X.det={id,error:need11(e.message)}}render();try{X.acc=await rpc('admin_club_access',{p_club:id})}catch(e){X.acc={error:need16(e.message)}}render()}
+const need16=m=>/could not find the function|schema cache|does not exist/i.test(m||'')?'Run supabase-12, supabase-13 and supabase-16 in Supabase first.':m;
+function accessBlock(){const a=X.acc;if(!a)return'<h2>Club code and password</h2><p class="empty">Loading…</p>';if(a.error)return`<h2>Club code and password</h2><p class="err">${esc(a.error)}</p>`;
+return`<h2>Club code and password</h2><div class="kv"><span>Club code (8 digits)</span><span><b>${esc(a.code||'-')}</b></span></div><div class="kv"><span>Club password (5 digits)</span><span><b>${esc(a.password||'-')}</b></span></div>
+<div class="kv"><span>Sport</span><span>${esc(cap(a.sport||'not set'))}</span></div><div class="kv"><span>Members</span><span>${a.members}${a.pending_role?` (${a.pending_role} waiting for a role)`:''}</span></div>
+<div class="btns"><button class="btn p" data-a="cpw">Change club password</button><button class="btn" data-a="ccode">New club code</button><button class="btn" data-a="csport">Change sport</button></div>
+<h2>Blocked from this club</h2>${(a.blocked||[]).map(b=>`<div class="kv"><span>${esc(b.email||b.name||'')}<br><span class="sub">until ${fmt(b.until)}</span></span><span><button class="btn" data-a="unblk" data-v="${b.user_id}">Unblock</button></span></div>`).join('')||'<p class="sub">Nobody is blocked.</p>'}`}
 async function clubAct(fn,args,msg){try{await rpc(fn,args);toast(msg);await load();if(csel){try{X.det=await rpc('admin_club_detail',{p_club:csel})}catch(e){}}render()}catch(e){toast(need11(e.message))}}
 async function openMore(k){more=k;render();try{
 if(k=='upd'){const r=await rest('app_config?key=eq.app&select=value');X.cfg=(r[0]&&r[0].value)||{}}
@@ -68,16 +78,16 @@ const teams=sp&&sp.teams.length?sp.teams.map(t=>`<div class="kv"><span>${esc(t.n
 let body;
 if(!d)body='<p class="empty">Loading members and payments…</p>';
 else if(d.error)body=`<p class="err">${esc(d.error)}</p>`;
-else body=`<h2>Members</h2>${d.members.map(m=>`<div class="card" style="padding:10px"><div class="top"><b style="overflow:hidden;text-overflow:ellipsis">${esc(m.email||'')}</b><span class="tag ${m.status=='active'?'ok':'warn'}">${esc(m.status)}</span></div><div class="sub">${esc(m.name||'')} · seen ${fmt(m.last_seen)}</div><div class="btns" style="margin-top:8px"><select class="sel" data-role="${m.user_id}">${['owner','coach','media'].map(r=>`<option ${m.role==r?'selected':''}>${r}</option>`).join('')}</select>${m.status!='active'?`<button class="btn p" data-a="mset" data-v="${m.user_id}:active">Approve</button>`:''}${m.status!='removed'?`<button class="btn" data-a="mset" data-v="${m.user_id}:removed">Remove</button>`:''}</div></div>`).join('')||'<p class="sub">No members.</p>'}
+else body=`<h2>Members</h2>${d.members.map(m=>`<div class="card" style="padding:10px"><div class="top"><b style="overflow:hidden;text-overflow:ellipsis">${esc(m.email||'')}</b><span class="tag ${m.status=='active'?'ok':'warn'}">${esc(m.status)}</span></div><div class="sub">${esc(m.name||'')} · seen ${fmt(m.last_seen)}</div><div class="btns" style="margin-top:8px"><select class="sel" data-role="${m.user_id}">${['owner','coach','media'].map(r=>`<option ${m.role==r?'selected':''}>${r}</option>`).join('')}</select>${m.status!='active'?`<button class="btn p" data-a="mset" data-v="${m.user_id}:active">Approve</button>`:''}${m.status!='removed'?`<button class="btn" data-a="mset" data-v="${m.user_id}:removed">Remove</button>`:''}${m.role!='owner'?`<button class="btn d" data-a="mblk" data-v="${m.user_id}">Block 30 days</button>`:''}</div></div>`).join('')||'<p class="sub">No members.</p>'}
 <h2>Record a payment</h2><div class="f"><div class="two"><label>Amount (R)<input type="number" id="pa-amt" step="0.01" min="0"></label><label>Method<select class="sel" id="pa-method"><option>EFT</option><option>Cash</option><option>Other</option></select></label></div>
 <div class="two"><label>Paid on<input type="date" id="pa-on" value="${todayS()}"></label><label>Paid until<input type="date" id="pa-until" value="${addDays(base,30)}"></label></div><label>Note<input type="text" id="pa-note"></label><div class="btns"><button class="btn p" data-a="paysave">Save payment</button></div></div>
 <h2>Payment history</h2>${d.payments.map(p=>`<div class="kv"><span>${esc(p.paid_on||'')} · ${esc(p.method||'')}</span><span>${money(p.amount)} until ${esc(p.paid_until||'')}</span></div>`).join('')||'<p class="sub">No payments yet.</p>'}`;
 el.innerHTML=`<h2 style="margin-top:0">${esc(c.name)}</h2><p class="sub">${esc((d&&d.location)||c.location||'')}</p>
 <div class="kv"><span>Status</span><span>${c.active?(c.live?'Open':'Ended'):'Closed'}</span></div><div class="kv"><span>Plan</span><span>${esc(c.plan)}</span></div>
 <div class="kv"><span>Open until</span><span>${c.until||'No end date'}</span></div><div class="kv"><span>Owner</span><span>${esc(c.owner||'None')}</span></div>
-${d&&!d.error?`<div class="kv"><span>Join code</span><span>${esc(d.join_code||'')}</span></div><div class="kv"><span>Created</span><span>${fmt(d.created_at)}</span></div>`:''}
+${d&&!d.error?`<div class="kv"><span>Created</span><span>${fmt(d.created_at)}</span></div>`:''}
 ${sp?`<div class="kv"><span>Players</span><span>${sp.players}</span></div><div class="kv"><span>Fixtures</span><span>${sp.fixtures} (${sp.confirmed} confirmed)</span></div><div class="kv"><span>Training sessions</span><span>${sp.trainings}</span></div>`:''}
-<h2>Teams and sports</h2>${teams}
+${accessBlock()}<h2>Teams and sports</h2>${teams}
 <h2>Edit club</h2><div class="f"><label>Name<input type="text" id="ce-name" value="${esc(c.name)}"></label><label>Town<input type="text" id="ce-loc" value="${esc((d&&d.location)||c.location||'')}"></label><div class="btns"><button class="btn" data-a="ren">Save name</button></div>
 <div class="two"><label>Plan<select class="sel" id="cs-plan">${plans.map(p=>`<option ${p==c.plan?'selected':''}>${esc(p)}</option>`).join('')}</select></label><label>Grace days<input type="number" id="cs-grace" min="0" max="60" value="${c.grace??0}"></label></div>
 <label>Open until<input type="date" id="cs-until" value="${c.until||''}"></label><label class="ck"><input type="checkbox" id="cs-active" ${c.active?'checked':''}> Club switched on</label><div class="btns"><button class="btn" data-a="cset">Save plan and dates</button></div></div>
@@ -86,7 +96,7 @@ ${body}
 <div class="btns"><button class="btn d" data-a="delclub">Delete this club</button></div><div class="btns"><button class="btn" data-a="cclose">Done</button></div>`;
 $('#sh').classList.add('on');el.scrollTop=sc}
 function moreView(){
-if(!more)return `<h1>More</h1><p class="sub">Tools for running Kiibo Studios.</p><div style="height:12px"></div>${[['upd','App updates and maintenance','Push a new version or switch the app off for a while'],['ann','Announcements','Send a message to everyone, one club or one person'],['pay','Payments','What each club has paid'],['sp','Sports overview','Which club plays which sport']].map(x=>`<button class="row" data-a="more" data-v="${x[0]}"><div class="m"><b>${x[1]}</b><span>${x[2]}</span></div></button>`).join('')}<p class="sub" style="margin-top:18px">Kiibo Control v${KC_VER}</p>`;
+if(!more)return `<h1>More</h1><p class="sub">Tools for running Kiibo Studios.</p><div style="height:12px"></div>${[['upd','App updates and maintenance','Push a new version or switch the app off for a while'],['ann','Announcements','Send a message to everyone, one club or one person'],['pay','Payments','What each club has paid'],['sp','Sports overview','Which club plays which sport'],['pin','PIN lock','Ask for a PIN when the app opens']].map(x=>`<button class="row" data-a="more" data-v="${x[0]}"><div class="m"><b>${x[1]}</b><span>${x[2]}</span></div></button>`).join('')}<p class="sub" style="margin-top:18px">Kiibo Control v${KC_VER}</p>`;
 const back=`<button class="btn" data-a="back" style="margin-bottom:10px">Back</button>`;
 if(more=='upd'){const c=X.cfg;if(!c)return back+'<h1>App updates</h1><p class="empty">Loading…</p>';
 return back+`<h1>App updates</h1><p class="sub">Controls what every phone running Kiibo Studios sees when it opens.</p>
@@ -109,6 +119,7 @@ if(more=='pay'){const P=X.pay;if(!P)return back+'<h1>Payments</h1><p class="empt
 const mo=todayS().slice(0,7),all=P.reduce((s,p)=>s+Number(p.amount||0),0),mth=P.filter(p=>(p.paid_on||'').startsWith(mo)).reduce((s,p)=>s+Number(p.amount||0),0),nm=id=>(D.C.find(c=>c.id==id)||{}).name||'Deleted club';
 return back+`<h1>Payments</h1><div class="grid" style="margin-top:12px"><div class="st"><b>${money(mth)}</b><span>This month</span></div><div class="st"><b>${money(all)}</b><span>All recorded</span></div></div>
 <h2>Latest</h2>${P.slice(0,25).map(p=>`<div class="card" style="padding:10px"><div class="top"><b>${esc(nm(p.club_id))}</b><b>${money(p.amount)}</b></div><span class="sub">${esc(p.paid_on||'')} · ${esc(p.method||'')} · until ${esc(p.paid_until||'')}${p.note?' · '+esc(p.note):''}</span></div>`).join('')||'<p class="empty">No payments recorded yet.</p>'}`}
+if(more=='pin')return back+`<h1>PIN lock</h1><p class="sub">You stay signed in. The PIN only stops other people opening the app on this phone. Status: ${pinOn()?'On':'Off'}.</p><div class="btns"><button class="btn p" data-a="pinset">${pinOn()?'Change or remove PIN':'Set a PIN'}</button></div>`;
 if(more=='sp'){const T=spTotals(),ks=Object.keys(T);
 if(!X.sp)return back+'<h1>Sports</h1><p class="empty">Sports data is not available. Run Kiibo Studios database part 10.</p>';
 return back+`<h1>Sports</h1><div class="grid" style="margin-top:12px">${ks.map(k=>`<div class="st"><b>${T[k].teams}</b><span>${esc(cap(k))} teams, ${T[k].clubs.size} clubs, ${T[k].players} players</span></div>`).join('')||'<p class="empty">No teams yet.</p>'}</div>
@@ -165,6 +176,7 @@ document.addEventListener('click',e=>{
 if(e.target.id=='sh'){sel=null;csel=null;return render()}
 const b=e.target.closest('[data-a]');if(!b)return;const v=b.dataset.v,a=b.dataset.a;
 if(a=='login')return login();
+if(a=='pinok'||a=='pinset')return;
 if(a=='tab'){tab=v;if(v=='more')more='';window.scrollTo(0,0)}
 else if(a=='fl')fl=v;
 else if(a=='open')sel=v;
@@ -188,6 +200,11 @@ else if(a=='ren')return clubAct('admin_update_club',{p_club:csel,p_name:val('ce-
 else if(a=='cset')return clubAct('admin_set_club',{p_club:csel,p_active:chk('cs-active'),p_plan:val('cs-plan'),p_paid_until:val('cs-until')||null,p_grace:+val('cs-grace')||0},'Saved');
 else if(a=='paysave'){const amt=+val('pa-amt'),until=val('pa-until'),c=D.C.find(y=>y.id==csel);if(!(amt>0))return toast('Enter the amount');if(!until)return toast('Choose a date');if(!confirm('Record '+money(amt)+' for '+c.name+'? The club will be switched on until '+until+'.'))return;return clubAct('admin_record_payment',{p_club:csel,p_amount:amt,p_method:val('pa-method'),p_note:val('pa-note'),p_paid_on:val('pa-on')||null,p_paid_until:until},'Payment saved')}
 else if(a=='delclub'){delClub();return}
+else if(a=='cpw'){const p=prompt('New 5-digit club password. Leave empty for a random one. Members are asked to enter it once; nobody is signed out.');if(p===null)return;const t=p.trim();if(t&&!/^\d{5}$/.test(t))return toast('The password must be exactly 5 digits');return clubAct('set_club_password',{p_club:csel,p_password:t||null},'Club password changed').then(()=>openClub(csel))}
+else if(a=='ccode'){if(!confirm('Create a new 8-digit club code? The old code and any QR code made from it stop working.'))return;return clubAct('regenerate_club_code',{p_club:csel},'New club code created').then(()=>openClub(csel))}
+else if(a=='csport'){const x=prompt('Sport for this club: rugby, football, cricket or netball');if(!x)return;const k=x.trim().toLowerCase();if(!['rugby','football','cricket','netball'].includes(k))return toast('Use rugby, football, cricket or netball');return clubAct('admin_set_club_sport',{p_club:csel,p_sport:k},'Sport changed').then(()=>openClub(csel))}
+else if(a=='unblk')return clubAct('unblock_member',{p_club:csel,p_user:v},'Unblocked').then(()=>openClub(csel));
+else if(a=='mblk'){const m=X.det.members.find(y=>y.user_id==v);if(!confirm('Remove '+m.email+' and block them from this club for 30 days? You can unblock them earlier.'))return;return clubAct('admin_block_member',{p_club:csel,p_user:v,p_days:30},'Blocked for 30 days').then(()=>openClub(csel))}
 else if(a=='pub'){const lat=val('u-lat').trim(),min=val('u-min').trim(),url=val('u-url').trim(),force=chk('u-force'),mnt=chk('u-mnt');
 if(!verOk(lat)||!verOk(min))return toast('Versions look like 1.2.0');if(cmpv(min,lat)>0)return toast('Lowest version cannot be above the latest');
 if(force&&!url&&!confirm('There is no download link, so blocked phones have nowhere to update. Continue?'))return;
@@ -202,4 +219,11 @@ async function pubUpd(args,msg){try{await rpc('admin_publish_update',args);toast
 async function annDo(fn,args,msg){try{await rpc(fn,args);toast(msg);await openMore('ann')}catch(e){toast(need11(e.message))}}
 document.addEventListener('change',e=>{const t=e.target,u=t&&t.dataset&&t.dataset.role;if(!u)return;const m=X.det&&X.det.members&&X.det.members.find(y=>y.user_id==u);if(!m)return;if(!confirm('Make '+m.email+' a '+t.value+'?'))return render();clubAct('admin_set_member',{p_user:u,p_club:csel,p_role:t.value,p_status:m.status},'Role changed')});
 document.addEventListener('keydown',e=>{if(e.key=='Enter'&&!SES&&e.target.id=='pw')login()});
-render();if(SES)load();
+/* optional PIN lock: the session stays signed in, the PIN only hides the screen */
+const PH=async t=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('kc|'+t)))].map(x=>x.toString(16).padStart(2,'0')).join('');
+const pinOn=()=>{try{return !!localStorage.getItem('kc_pin')}catch(e){return false}};
+function pinGate(){$('#app').innerHTML='<div class="login"><h1>Kiibo Control</h1><p class="sub">Enter your PIN.</p><input type="password" inputmode="numeric" id="pin" placeholder="PIN" autofocus><button class="btn p" data-a="pinok">Unlock</button></div>';$('#nav').innerHTML=''}
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a;
+if(a=='pinok'){if(await PH($('#pin').value)!==localStorage.getItem('kc_pin'))return toast('Wrong PIN');render();if(SES)load()}
+if(a=='pinset'){const p=prompt('Choose a PIN of 4 to 8 digits. Leave empty to switch the PIN off.');if(p===null)return;if(!p.trim()){localStorage.removeItem('kc_pin');toast('PIN off');return openMore('pin')}if(!/^\d{4,8}$/.test(p.trim()))return toast('Use 4 to 8 digits');localStorage.setItem('kc_pin',await PH(p.trim()));toast('PIN saved');openMore('pin')}});
+if(pinOn()&&SES)pinGate();else{render();if(SES)load()}
